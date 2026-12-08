@@ -1,0 +1,248 @@
+name: Auto Build CrossDesk HarmonyOS Mobile
+
+on:
+  schedule:
+    # Every 6 hours, check upstream kunkundi/crossdesk for a new release
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Upstream tag or branch (leave empty for latest release, or enter dev)'
+        required: false
+        default: ''
+        type: string
+      force_rebuild:
+        description: 'Rebuild even if the release already exists'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    name: Check Upstream Version
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      source_ref: ${{ steps.resolve.outputs.source_ref }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      release_name: ${{ steps.resolve.outputs.release_name }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      upstream_url: ${{ steps.resolve.outputs.upstream_url }}
+    steps:
+      - name: Resolve target version
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REF: ${{ inputs.source_ref }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || 'false' }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$INPUT_REF" && "$INPUT_REF" != "latest" ]]; then
+            SOURCE_REF="$INPUT_REF"
+            if [[ "$SOURCE_REF" == "dev" || "$SOURCE_REF" == "main" ]]; then
+              SHA="$(curl -fsSL "https://api.github.com/repos/kunkundi/crossdesk/commits/${SOURCE_REF}" | jq -r '.sha')"
+              SHORT_SHA="${SHA:0:7}"
+              BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
+              RELEASE_TAG="${SOURCE_REF}-${BUILD_DATE}-${SHORT_SHA}"
+              RELEASE_NAME="CrossDesk HarmonyOS Mobile (${SOURCE_REF} @ ${SHORT_SHA})"
+              IS_PRERELEASE="true"
+              UPSTREAM_URL="https://github.com/kunkundi/crossdesk/commit/${SHA}"
+            else
+              RELEASE_TAG="$SOURCE_REF"
+              RELEASE_NAME="CrossDesk HarmonyOS Mobile ${SOURCE_REF}"
+              IS_PRERELEASE="false"
+              UPSTREAM_URL="https://github.com/kunkundi/crossdesk/releases/tag/${SOURCE_REF}"
+            fi
+          else
+            LATEST_JSON="$(curl -fsSL "https://api.github.com/repos/kunkundi/crossdesk/releases/latest")"
+            SOURCE_REF="$(echo "$LATEST_JSON" | jq -r '.tag_name')"
+            RELEASE_TAG="$SOURCE_REF"
+            RELEASE_NAME="CrossDesk HarmonyOS Mobile ${SOURCE_REF}"
+            IS_PRERELEASE="false"
+            UPSTREAM_URL="$(echo "$LATEST_JSON" | jq -r '.html_url')"
+          fi
+
+          SHOULD_BUILD="true"
+          if [[ "$FORCE_REBUILD" != "true" ]]; then
+            if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              echo "Release $RELEASE_TAG already exists; skipping build."
+              SHOULD_BUILD="false"
+            fi
+          fi
+
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "source_ref=${SOURCE_REF}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "release_name=${RELEASE_NAME}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "upstream_url=${UPSTREAM_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Target: source_ref=$SOURCE_REF release_tag=$RELEASE_TAG should_build=$SHOULD_BUILD"
+
+  build:
+    name: Build HarmonyOS Mobile HAP (arm64)
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout upstream CrossDesk
+        uses: actions/checkout@v4
+        with:
+          repository: kunkundi/crossdesk
+          ref: ${{ needs.check.outputs.source_ref }}
+          submodules: recursive
+          path: upstream
+          persist-credentials: false
+
+      - name: Set up Java 17
+        id: java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            autoconf automake libtool nasm libgl1-mesa-dev jq
+
+      - name: Install xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.1'
+
+      - name: Setup HarmonyOS CLI Tools (API 26)
+        uses: ErBWs/setup-ohos@v2
+        with:
+          version: '26.0.0.821'
+          cache: true
+
+      - name: Adapt Linux Command Line Tools layout for CrossDesk build.py
+        run: |
+          set -euo pipefail
+          TOOLS_ROOT="$HOME/ohos-sdk/command-line-tools"
+          echo "=== command-line-tools layout ==="
+          ls -la "$TOOLS_ROOT"
+          ls -la "$TOOLS_ROOT/bin" || true
+          ls -la "$TOOLS_ROOT/tool" || true
+
+          # Map macOS DevEco Studio relative paths expected by apps/harmony/scripts/build.py
+          # without dirtying the upstream git working tree.
+          mkdir -p "$TOOLS_ROOT/tools/ohpm/bin" "$TOOLS_ROOT/tools/hvigor/bin" "$TOOLS_ROOT/jbr/Contents"
+
+          if [[ -d "$TOOLS_ROOT/tool/node" ]]; then
+            ln -sfn "$TOOLS_ROOT/tool/node" "$TOOLS_ROOT/tools/node"
+          fi
+          cat > "$TOOLS_ROOT/tools/ohpm/bin/ohpm" <<WRAPPER
+          #!/usr/bin/env bash
+          exec "$TOOLS_ROOT/bin/ohpm" "\$@"
+          WRAPPER
+          cat > "$TOOLS_ROOT/tools/hvigor/bin/hvigorw" <<WRAPPER
+          #!/usr/bin/env bash
+          exec "$TOOLS_ROOT/bin/hvigorw" "\$@"
+          WRAPPER
+          sed -i 's/^          //' "$TOOLS_ROOT/tools/ohpm/bin/ohpm" "$TOOLS_ROOT/tools/hvigor/bin/hvigorw"
+          chmod +x "$TOOLS_ROOT/tools/ohpm/bin/ohpm" "$TOOLS_ROOT/tools/hvigor/bin/hvigorw"
+          ln -sfn "$JAVA_HOME" "$TOOLS_ROOT/jbr/Contents/Home"
+
+          echo "DEVECO_STUDIO_HOME=$TOOLS_ROOT" >> "$GITHUB_ENV"
+          echo "DEVECO_SDK_HOME=$TOOLS_ROOT/sdk" >> "$GITHUB_ENV"
+
+          # Verify tool availability
+          "$TOOLS_ROOT/tools/node/bin/node" -v
+          "$TOOLS_ROOT/tools/ohpm/bin/ohpm" -v
+          "$TOOLS_ROOT/tools/hvigor/bin/hvigorw" -v
+
+      - name: Restore native package & ohpm caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.xmake
+            ~/.ohpm
+            upstream/apps/harmony/.native/packages
+          key: harmony-mobile-deps-v1-${{ hashFiles('upstream/apps/harmony/native/xmake.lua', 'upstream/deps/submodules/minirtc/xmake.lua', 'upstream/apps/harmony/oh-package.json5') }}
+          restore-keys: |
+            harmony-mobile-deps-v1-
+
+      - name: Build CrossDesk HarmonyOS Mobile HAP (unsigned)
+        working-directory: upstream
+        run: |
+          python3 apps/harmony/scripts/build.py --mobile --release
+
+      - name: Package output artifact
+        id: pkg
+        env:
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          SRC_HAP="upstream/apps/harmony/.native/mobile-project/entry/build/default/outputs/default/entry-default-unsigned.hap"
+          if [[ ! -f "$SRC_HAP" ]]; then
+            echo "Expected HAP not found at $SRC_HAP"
+            find upstream/apps/harmony/.native -name "*.hap" || true
+            exit 1
+          fi
+          OUT_DIR="${RUNNER_TEMP}/release-assets"
+          mkdir -p "$OUT_DIR"
+          HAP_NAME="CrossDesk-harmony-mobile-${RELEASE_TAG}-unsigned.hap"
+          cp "$SRC_HAP" "${OUT_DIR}/${HAP_NAME}"
+          (cd "$OUT_DIR" && sha256sum "$HAP_NAME" > "${HAP_NAME}.sha256")
+          echo "out_dir=${OUT_DIR}" >> "$GITHUB_OUTPUT"
+          echo "hap_name=${HAP_NAME}" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_DIR"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CrossDesk-harmony-mobile-${{ needs.check.outputs.release_tag }}-unsigned
+          path: ${{ steps.pkg.outputs.out_dir }}/*
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.check.outputs.release_tag }}
+          RELEASE_NAME: ${{ needs.check.outputs.release_name }}
+          IS_PRERELEASE: ${{ needs.check.outputs.is_prerelease }}
+          UPSTREAM_URL: ${{ needs.check.outputs.upstream_url }}
+          SOURCE_REF: ${{ needs.check.outputs.source_ref }}
+          HAP_NAME: ${{ steps.pkg.outputs.hap_name }}
+          OUT_DIR: ${{ steps.pkg.outputs.out_dir }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          SHA256_VAL="$(cut -d' ' -f1 "${OUT_DIR}/${HAP_NAME}.sha256")"
+          printf '%s\n' \
+            "Automated unsigned HarmonyOS mobile/tablet (phone/tablet, arm64, API 20+) build from upstream CrossDesk." \
+            "" \
+            "- **Upstream ref**: \`${SOURCE_REF}\` (${UPSTREAM_URL})" \
+            "- **Artifact**: \`${HAP_NAME}\` (unsigned HAP — sign on your HarmonyOS device or with DevEco Studio before installing)" \
+            "- **SHA-256**: \`${SHA256_VAL}\`" > "$NOTES_FILE"
+
+          PRERELEASE_FLAG=""
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" "${OUT_DIR}/${HAP_NAME}" "${OUT_DIR}/${HAP_NAME}.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" --title "$RELEASE_NAME" --notes-file "$NOTES_FILE" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$RELEASE_TAG" "${OUT_DIR}/${HAP_NAME}" "${OUT_DIR}/${HAP_NAME}.sha256" \
+              --title "$RELEASE_NAME" \
+              --notes-file "$NOTES_FILE" \
+              $PRERELEASE_FLAG \
+              --repo "$GITHUB_REPOSITORY"
+          fi
