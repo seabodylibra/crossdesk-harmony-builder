@@ -2,8 +2,8 @@ name: Auto Build CrossDesk HarmonyOS Mobile
 
 on:
   schedule:
-    # Every 6 hours, check upstream kunkundi/crossdesk for a new release
-    - cron: '17 */6 * * *'
+    # Check upstream kunkundi/crossdesk every hour (6s no-op when no new release; avoids missed GitHub cron ticks)
+    - cron: '37 * * * *'
   workflow_dispatch:
     inputs:
       source_ref:
