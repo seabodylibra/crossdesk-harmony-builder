@@ -41,10 +41,65 @@ jobs:
         run: |
           set -euo pipefail
 
+          # Keep HTTP status and headers so a permission error is not mistaken for a rate limit.
+          fetch_upstream() {
+            local endpoint="$1" headers status body
+            local -a auth=(-H "Authorization: Bearer $GH_TOKEN")
+            headers="$(mktemp)" || return 1
+            body="$(mktemp)" || { rm -f "$headers"; return 1; }
+            while :; do
+              if ! status="$(curl --silent --show-error --location --proto-redir '=https' --connect-timeout 10 --max-time 30 \
+                  -H 'Accept: application/vnd.github+json' "${auth[@]}" \
+                  --dump-header "$headers" --output "$body" --write-out '%{http_code}' \
+                  "https://api.github.com/repos/kunkundi/crossdesk/$endpoint")"; then
+                rm -f "$headers" "$body"
+                return 1
+              fi
+              if [[ "$status" == 200 ]]; then
+                cat "$body"
+                local result=$?
+                rm -f "$headers" "$body"
+                return "$result"
+              fi
+              if [[ "$status" == 429 ]] || { [[ "$status" == 403 ]] && {
+                grep -Eiq '^(retry-after:|x-ratelimit-remaining:[[:space:]]*0[[:space:]]*$)' "$headers" ||
+                jq -e '(.message // "") | test("rate limit"; "i")' "$body" >/dev/null 2>&1
+              }; }; then
+                rm -f "$headers" "$body"
+                return 75
+              fi
+              # The upstream is public. Preserve public reads if the repo token cannot see it.
+              if (( ${#auth[@]} )) && { [[ "$status" == 404 ]] || {
+                [[ "$status" == 403 ]] &&
+                jq -e '(.message // "") | test("resource not accessible by integration"; "i")' "$body" >/dev/null 2>&1
+              }; }; then
+                echo "Upstream token access unavailable (HTTP $status); trying public access." >&2
+                auth=()
+                continue
+              fi
+              echo "::error::Upstream $endpoint request returned HTTP $status." >&2
+              rm -f "$headers" "$body"
+              return 1
+            done
+          }
+
+          handle_upstream_failure() {
+            if [[ "$1" == 75 && "$GITHUB_EVENT_NAME" == schedule ]]; then
+              echo "::warning::Upstream GitHub API rate-limited; skipping this run, no build or release. The next scheduled run will check again."
+              echo "should_build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "$1" == 75 ]]; then
+              echo "::error::Upstream GitHub API rate-limited; retry the manual run after the limit resets."
+            fi
+            exit "$1"
+          }
+
           if [[ -n "$INPUT_REF" && "$INPUT_REF" != "latest" ]]; then
             SOURCE_REF="$INPUT_REF"
             if [[ "$SOURCE_REF" == "dev" || "$SOURCE_REF" == "main" ]]; then
-              SHA="$(curl -fsSL "https://api.github.com/repos/kunkundi/crossdesk/commits/${SOURCE_REF}" | jq -r '.sha')"
+              COMMIT_JSON="$(fetch_upstream "commits/$SOURCE_REF")" || handle_upstream_failure "$?"
+              SHA="$(jq -er '.sha | select(type == "string" and test("^[0-9a-f]{40}$"))' <<< "$COMMIT_JSON")"
               SHORT_SHA="${SHA:0:7}"
               BUILD_DATE="$(TZ=Asia/Shanghai date +%Y%m%d)"
               RELEASE_TAG="${SOURCE_REF}-${BUILD_DATE}-${SHORT_SHA}"
@@ -58,12 +113,12 @@ jobs:
               UPSTREAM_URL="https://github.com/kunkundi/crossdesk/releases/tag/${SOURCE_REF}"
             fi
           else
-            LATEST_JSON="$(curl -fsSL "https://api.github.com/repos/kunkundi/crossdesk/releases/latest")"
-            SOURCE_REF="$(echo "$LATEST_JSON" | jq -r '.tag_name')"
+            LATEST_JSON="$(fetch_upstream releases/latest)" || handle_upstream_failure "$?"
+            SOURCE_REF="$(jq -er '.tag_name | select(type == "string" and length > 0)' <<< "$LATEST_JSON")"
             RELEASE_TAG="$SOURCE_REF"
             RELEASE_NAME="CrossDesk HarmonyOS Mobile ${SOURCE_REF}"
             IS_PRERELEASE="false"
-            UPSTREAM_URL="$(echo "$LATEST_JSON" | jq -r '.html_url')"
+            UPSTREAM_URL="$(jq -er '.html_url | select(type == "string" and length > 0)' <<< "$LATEST_JSON")"
           fi
 
           SHOULD_BUILD="true"
